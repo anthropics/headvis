@@ -1,31 +1,38 @@
 # Copyright 2026 Anthropic, PBC
 # SPDX-License-Identifier: Apache-2.0
 """
-Reference backend for headvis — implements the 6 endpoints the frontend calls.
+headvis backend — Gemma-3 1B implementation.
 
-The frontend works fully static (no backend) if data/server_config.json is {}
-or missing. With a backend, you unlock live attribution compute, custom-prompt
-ingestion, and UMAP point projection.
+4 endpoints implemented:
+  add_custom_sequence   — tokenize + forward + extract attention
+  delete_custom_sequence — file I/O
+  save_umap_clusters     — file I/O
+  project_to_umap        — forward + apply saved PCA rotation
 
-Every request body includes a `context` field forwarded verbatim from
-data/server_config.json. The frontend never interprets it — you decide what
-goes in it (model path, head-coordinate mapping, cache dir, whatever your
-implementation needs).
-
-Side-effect contract: endpoints that produce durable results should also write
-them into the data/ tree so subsequent loads hit the static cache instead of
-recomputing. The frontend always tries cache first.
+2 stubbed (need SAE):
+  qk_attributions, ov_attributions
 
     pip install fastapi uvicorn
     uvicorn server:app --host 0.0.0.0 --port 8080
 """
 
+import os
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import hashlib
+import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 app = FastAPI(title="headvis backend")
 app.add_middleware(
@@ -37,9 +44,38 @@ app.add_middleware(
 )
 
 DATA_DIR = Path("data")
+# TODO: Update this to wherever you've downloaded the model.
+DEFAULT_MODEL_DIR = "/root/headvis_assets/gemma3"
+DEFAULT_MAX_LEN = 512
 
 
-# --- Request/response schemas ---------------------------------------------
+# --- Lazy model loading ---------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_model(model_dir: str):
+    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    model = (
+        AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            local_files_only=True,
+            torch_dtype=torch.bfloat16,
+            attn_implementation="eager",
+        )
+        .to("cuda")
+        .eval()
+    )
+    return tok, model
+
+
+def model_from_context(ctx: dict):
+    model_dir = ctx.get("model_dir", DEFAULT_MODEL_DIR)
+    max_len = ctx.get("max_seq_len", DEFAULT_MAX_LEN)
+    tok, model = get_model(model_dir)
+    return tok, model, max_len
+
+
+# --- Schemas --------------------------------------------------------------
 
 
 class AttributionRequest(BaseModel):
@@ -51,23 +87,6 @@ class AttributionRequest(BaseModel):
     context: dict[str, Any] = {}
 
 
-class FeaturePair(BaseModel):
-    # query_feature / key_feature are opaque to the frontend — carry whatever
-    # identifier your feature space uses
-    query_feature: Any
-    key_feature: Any
-    attribution: float
-    query_description: str
-    key_description: str
-    # snippets: [{"tokens": [str], "activations": [float], "interval": int}]
-    query_snippets: list[dict[str, Any]] = []
-    key_snippets: list[dict[str, Any]] = []
-
-
-class AttributionResponse(BaseModel):
-    pairs: list[FeaturePair]
-
-
 class CustomSequenceRequest(BaseModel):
     layer: int
     head: int
@@ -76,9 +95,8 @@ class CustomSequenceRequest(BaseModel):
 
 
 class CustomSequence(BaseModel):
-    sequence_id: str  # convention: "c" + short hash
+    sequence_id: str
     tokens: list[str]
-    # Sparse COO attention: flat index = q * seq_len + k
     attention_indices: list[int]
     attention_values: list[float]
     seq_len: int
@@ -95,7 +113,7 @@ class DeleteSequenceRequest(BaseModel):
 class SaveClustersRequest(BaseModel):
     layer: int
     head: int
-    clusters: list[dict[str, Any]]  # [{name: str, point_indices: [int]}]
+    clusters: list[dict[str, Any]]
     context: dict[str, Any] = {}
 
 
@@ -108,86 +126,217 @@ class ProjectRequest(BaseModel):
     context: dict[str, Any] = {}
 
 
-# --- Endpoints ------------------------------------------------------------
+# --- Stubbed (need SAE) ---------------------------------------------------
 
 
 @app.post("/api/head_vis/public/qk_attributions/v0")
-def qk_attributions(req: AttributionRequest) -> AttributionResponse:
-    """Decompose one attention edge into contributing (q_feature, k_feature) pairs.
-
-    Requires a trained sparse dictionary (SAE / transcoder). For each pair,
-    contribution to the pre-softmax score is the bilinear form:
-        (q_act * q_decoder) @ W_Q.T @ W_K @ (k_decoder * k_act)
-    where q_act/k_act are the feature activations at query_pos/key_pos.
-
-    Side-effect: write the response JSON to
-        data/attributions/qk/L{layer}H{head}S{seq_idx}Q{query_pos}K{key_pos}.json
-    and add an entry to data/attributions/manifest.json so the frontend finds
-    it in cache on the next load.
-    """
+def qk_attributions(req: AttributionRequest):
     raise HTTPException(501, "QK attribution requires a sparse feature dictionary — not implemented")
 
 
 @app.post("/api/head_vis/public/ov_attributions/v0")
-def ov_attributions(req: AttributionRequest) -> AttributionResponse:
-    """Decompose the OV circuit at (query_pos, key_pos) into feature pairs.
-
-    Same machinery as QK but through W_V @ W_O instead of W_Q.T @ W_K.
-    Same cache path pattern under data/attributions/ov/.
-    """
+def ov_attributions(req: AttributionRequest):
     raise HTTPException(501, "OV attribution requires a sparse feature dictionary — not implemented")
+
+
+# --- add_custom_sequence --------------------------------------------------
+
+
+def _sparsify(attn: torch.Tensor, seq_len: int, topk: int = 30) -> tuple[list[int], list[float]]:
+    k = min(topk, seq_len)
+    vals, cols = attn.topk(k, dim=-1)
+    vals_np = vals.float().cpu().numpy()
+    cols_np = cols.cpu().numpy()
+    indices, values = [], []
+    for q in range(seq_len):
+        for j in range(k):
+            v = float(vals_np[q, j])
+            if v <= 0.0:
+                continue
+            indices.append(q * seq_len + int(cols_np[q, j]))
+            values.append(v)
+    return indices, values
 
 
 @app.post("/api/head_vis/public/add_custom_sequence/v0")
 def add_custom_sequence(req: CustomSequenceRequest) -> CustomSequence:
-    """Tokenize raw text, run a forward pass, extract this head's attention.
+    tok, model, max_len = model_from_context(req.context)
+    cfg = model.config
 
-    SAE-free — just needs your model + tokenizer.
+    if not (0 <= req.layer < cfg.num_hidden_layers):
+        raise HTTPException(400, f"layer {req.layer} out of range [0, {cfg.num_hidden_layers})")
+    if not (0 <= req.head < cfg.num_attention_heads):
+        raise HTTPException(400, f"head {req.head} out of range [0, {cfg.num_attention_heads})")
 
-    Side-effect: append the returned object to
-        data/custom_sequences/L{layer}H{head}.json
-    (shape: {"sequences": [...]}). Create the file if it doesn't exist.
+    enc = tok(req.text, return_tensors="pt", truncation=True, max_length=max_len).to("cuda")
+    seq_len = int(enc.input_ids.shape[1])
+    if seq_len < 2:
+        raise HTTPException(400, "text too short after tokenization")
 
-    HuggingFace sketch:
-        ids = tokenizer(req.text, return_tensors="pt").input_ids
-        attn = model(ids, output_attentions=True).attentions[req.layer][0, req.head]
-        vals, idx = attn.flatten().topk(min(500, attn.numel()))
-        # return CustomSequence(...)
-    """
-    raise HTTPException(501, "Custom sequence ingestion not implemented — needs model + tokenizer")
+    with torch.no_grad():
+        out = model(**enc, output_attentions=True)
+
+    attn = out.attentions[req.layer][0, req.head, :seq_len, :seq_len]
+    indices, values = _sparsify(attn, seq_len)
+
+    # Max activation excludes position 0 (frontend convention).
+    if seq_len >= 3:
+        max_act = float(attn[1:, 1:].max())
+    else:
+        max_act = float(attn.max())
+
+    tokens = [tok.decode([int(t)]) for t in enc.input_ids[0]]
+    seq_id = "c" + hashlib.sha256(req.text.encode()).hexdigest()[:8]
+
+    result = CustomSequence(
+        sequence_id=seq_id,
+        tokens=tokens,
+        attention_indices=indices,
+        attention_values=values,
+        seq_len=seq_len,
+        max_activation=max_act,
+    )
+
+    # Side-effect: persist to data/custom_sequences/L{l}H{h}.json.
+    path = DATA_DIR / "custom_sequences" / f"L{req.layer}H{req.head}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = {"sequences": []}
+    if path.exists():
+        existing = json.loads(path.read_text())
+    existing["sequences"] = [s for s in existing["sequences"] if s["sequence_id"] != seq_id]
+    existing["sequences"].append(result.model_dump())
+    path.write_text(json.dumps(existing))
+
+    return result
+
+
+# --- delete_custom_sequence -----------------------------------------------
 
 
 @app.post("/api/head_vis/public/delete_custom_sequence/v0")
 def delete_custom_sequence(req: DeleteSequenceRequest) -> dict[str, bool]:
-    """Remove a sequence from data/custom_sequences/L{layer}H{head}.json.
+    path = DATA_DIR / "custom_sequences" / f"L{req.layer}H{req.head}.json"
+    if not path.exists():
+        return {"deleted": False}
+    data = json.loads(path.read_text())
+    before = len(data.get("sequences", []))
+    data["sequences"] = [s for s in data["sequences"] if s["sequence_id"] != req.sequence_id]
+    path.write_text(json.dumps(data))
+    return {"deleted": len(data["sequences"]) < before}
 
-    Pure file I/O — no model needed. Implementable out of the box.
-    """
-    raise HTTPException(501, "Not implemented")
+
+# --- save_umap_clusters ---------------------------------------------------
 
 
 @app.post("/api/head_vis/public/save_umap_clusters/v0")
 def save_umap_clusters(req: SaveClustersRequest) -> dict[str, bool]:
-    """Persist user-lassoed cluster labels into data/umap/L{layer}H{head}.json.
+    path = DATA_DIR / "umap" / f"L{req.layer}H{req.head}.json"
+    if not path.exists():
+        raise HTTPException(404, f"No UMAP data for L{req.layer}H{req.head}")
+    data = json.loads(path.read_text())
+    data["clusters"] = req.clusters
+    path.write_text(json.dumps(data))
+    return {"saved": True}
 
-    Pure file I/O — merge req.clusters into the existing JSON's clusters key.
-    """
-    raise HTTPException(501, "Not implemented")
+
+# --- project_to_umap ------------------------------------------------------
 
 
 @app.post("/api/head_vis/public/project_to_umap/v0")
 def project_to_umap(req: ProjectRequest) -> dict[str, Any]:
-    """Place a new (seq, q_pos, k_pos) triple onto the existing PCA/UMAP cloud.
+    tok, model, max_len = model_from_context(req.context)
+    cfg = model.config
 
-    Run a forward pass, extract the Q/K/O/V vectors at the positions, apply the
-    saved PCA rotation. If UMAP is used, transform() via the fitted reducer.
+    if not (0 <= req.layer < cfg.num_hidden_layers):
+        raise HTTPException(400, f"layer out of range")
+    if not (0 <= req.head < cfg.num_attention_heads):
+        raise HTTPException(400, f"head out of range")
 
-    Three valid response shapes (the frontend branches on them):
-        {"found_in_cloud": true, "existing_index": int}
-        {"found_in_cloud": false, "found_in_projected": true, "projected_index": int}
-        {"found_in_cloud": false, "found_in_projected": false,
-         "point": {"seq_idx": str, "top_q": int, "top_k": int, "norm": float,
-                   "pca": {"Q": [x,y,z], "K": [...], "O": [...], "V": [...]},
-                   "umap_views": [...], "tokens": [str]}}
-    """
-    raise HTTPException(501, "UMAP projection not implemented — needs model + saved PCA rotation")
+    # Load saved PCA rotation.
+    pca_path = DATA_DIR / "umap" / f"L{req.layer}H{req.head}_pca.npz"
+    if not pca_path.exists():
+        raise HTTPException(404, f"No saved PCA rotation for L{req.layer}H{req.head}")
+    pca = np.load(pca_path)
+
+    # Check if this exact point is already in the cloud.
+    cloud_path = DATA_DIR / "umap" / f"L{req.layer}H{req.head}.json"
+    cloud = json.loads(cloud_path.read_text())
+    for i, (sid, tq, tk) in enumerate(zip(cloud["seq_idx"], cloud["top_q"], cloud["top_k"])):
+        if str(sid) == str(req.seq_idx) and tq == req.query_pos and tk == req.key_pos:
+            return {"found_in_cloud": True, "existing_index": i}
+
+    # Resolve text. Custom sequences (c-prefix) come from custom_sequences/;
+    # dataset sequences need their tokens from umap/sequences.json.
+    if req.seq_idx.startswith("c"):
+        cs_path = DATA_DIR / "custom_sequences" / f"L{req.layer}H{req.head}.json"
+        if not cs_path.exists():
+            raise HTTPException(404, "custom sequence file not found")
+        cs_data = json.loads(cs_path.read_text())
+        match = next((s for s in cs_data["sequences"] if s["sequence_id"] == req.seq_idx), None)
+        if match is None:
+            raise HTTPException(404, f"custom sequence {req.seq_idx} not found")
+        text = "".join(match["tokens"][1:])  # skip <bos>, re-tokenize adds it back
+    else:
+        seq_tokens = json.loads((DATA_DIR / "umap" / "sequences.json").read_text()).get(str(req.seq_idx))
+        if seq_tokens is None:
+            raise HTTPException(404, f"sequence {req.seq_idx} not in token lookup")
+        text = "".join(seq_tokens[1:])
+
+    enc = tok(text, return_tensors="pt", truncation=True, max_length=max_len).to("cuda")
+    seq_len = int(enc.input_ids.shape[1])
+    if req.query_pos >= seq_len or req.key_pos >= seq_len:
+        raise HTTPException(400, f"position out of range for seq_len={seq_len}")
+
+    # Hook Q/K/V/O for the requested layer.
+    captured = {}
+    attn_mod = model.model.layers[req.layer].self_attn
+    hooks = [
+        attn_mod.q_proj.register_forward_hook(lambda m, i, o: captured.__setitem__("q", o)),
+        attn_mod.k_proj.register_forward_hook(lambda m, i, o: captured.__setitem__("k", o)),
+        attn_mod.v_proj.register_forward_hook(lambda m, i, o: captured.__setitem__("v", o)),
+        attn_mod.o_proj.register_forward_hook(lambda m, i, o: captured.__setitem__("o", i[0])),
+    ]
+    try:
+        with torch.no_grad():
+            model(**enc)
+            n_heads, n_kv, head_dim = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+            q = captured["q"].view(1, seq_len, n_heads, head_dim).transpose(1, 2)
+            k = captured["k"].view(1, seq_len, n_kv, head_dim).transpose(1, 2)
+            v = captured["v"].view(1, seq_len, n_kv, head_dim).transpose(1, 2)
+            o = captured["o"].view(1, seq_len, n_heads, head_dim).transpose(1, 2)
+            # Pre-RoPE, post-norm — matches the pipeline's PCA fitting.
+            q = attn_mod.q_norm(q)
+            k = attn_mod.k_norm(k)
+            q_vec = q[0, req.head, req.query_pos].float().cpu().numpy()
+            k_vec = k[0, 0, req.key_pos].float().cpu().numpy()  # MQA: single K/V head
+            v_vec = v[0, 0, req.key_pos].float().cpu().numpy()
+            o_vec = o[0, req.head, req.query_pos].float().cpu().numpy()
+    finally:
+        for h in hooks:
+            h.remove()
+
+    def apply_pca(vec, prefix):
+        components = pca[f"{prefix}_components"]  # (3, head_dim)
+        mean = pca[f"{prefix}_mean"]
+        return (components @ (vec - mean)).tolist()
+
+    tokens = [tok.decode([int(t)]) for t in enc.input_ids[0]]
+
+    return {
+        "found_in_cloud": False,
+        "found_in_projected": False,
+        "point": {
+            "seq_idx": req.seq_idx,
+            "top_q": req.query_pos,
+            "top_k": req.key_pos,
+            "norm": float(np.linalg.norm(q_vec)),
+            "pca": {
+                "Q": apply_pca(q_vec, "Q"),
+                "K": apply_pca(k_vec, "K"),
+                "V": apply_pca(v_vec, "V"),
+                "O": apply_pca(o_vec, "O"),
+            },
+            "umap_views": [],
+            "tokens": tokens,
+        },
+    }
