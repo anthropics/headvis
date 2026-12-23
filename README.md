@@ -94,3 +94,6 @@ Every JSON schema is in the docstrings of `data_pipeline.py`. A few that trip pe
 ## Deep linking
 
 The frontend supports URL state: `?layer=L&head=H&tab=T&interval=N`. For a specific attribution: `?layer=L&head=H&attr=qk&seq=ID&qpos=P&kpos=P`. See `src/Index.svelte` for the full param list.
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-L1 -->
